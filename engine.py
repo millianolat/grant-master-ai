@@ -51,23 +51,61 @@ def deadline_ok(value):
  try:
   d=datetime.datetime.fromisoformat(value.replace('Z','+00:00'));return d.tzinfo is not None and d>datetime.datetime.now(datetime.timezone.utc)
  except Exception:return False
-def deadline_evidence_matches(value,quote):
- # A future ISO timestamp alone is not evidence; require the same calendar date in the actual quote.
+def evidence_index(sources):
+ # Stable, overlapping, source-native passages; never ask a model to reconstruct a quote.
+ index={}
+ for source in sources:
+  text=source.get('text','');start=0;part=0
+  while start<len(text):
+   end=min(start+680,len(text))
+   if end<len(text):
+    boundary=text.rfind(' ',start+380,end)
+    if boundary>start:end=boundary
+   quote=text[start:end].strip()
+   if len(quote)>=12:
+    key=source['id'][:12]+':'+str(part)
+    index[key]={'source_id':source['id'],'quote':quote,'url':source.get('url'),'start':start}
+   if end>=len(text):break
+   start=max(start+1,end-180)
+   while start<end and start>0 and text[start-1]!=' ':start+=1
+   part+=1
+ return index
+def evidence_catalog(index):
+ return [{'evidence_id':k,'source_id':v['source_id'],'text':v['quote']} for k,v in index.items()]
+def resolve_evidence(item,index,field='quote',ref='evidence_id',source_id=None):
+ # A supplied ID must be genuine; invalid IDs cannot fall back to invented text.
+ if ref not in item:return item
+ ev=index.get(item.get(ref)) if isinstance(item.get(ref),str) else None
+ if ev and (source_id is None or ev['source_id']==source_id):
+  item[field]=ev['quote']
+  if field=='quote':item['source_id']=ev['source_id']
+ else:item[field]=''
+ return item
+def deadline_evidence_matches(value,quote,cycle_quote=''):
+ # A date should be explicit. A separately evidenced current-cycle heading may
+ # anchor a genuinely recurring annual date, but must never override an older explicit year.
  try:d=datetime.datetime.fromisoformat(value.replace('Z','+00:00'))
  except (AttributeError,ValueError):return False
- if not isinstance(quote,str) or str(d.year) not in quote:return False
+ if not isinstance(quote,str):return False
  month=d.strftime('%B');short=d.strftime('%b');day=str(d.day)
  numeric=[d.strftime('%Y-%m-%d'),d.strftime('%d/%m/%Y'),d.strftime('%d-%m-%Y')]
  if any(x in quote for x in numeric):return True
- pat=rf'(?i)(?:\b0?{day}(?:st|nd|rd|th)?\s+(?:{month}|{short})\.?\s*,?\s*{d.year}\b|\b(?:{month}|{short})\.?\s+0?{day}(?:st|nd|rd|th)?\s*,?\s*{d.year}\b)'
- return bool(re.search(pat,quote))
-def validated_foundations(result,sources):
- # Only literal external quotations pass forward as evidence. Free-form analysis is not proof.
+ datepat=rf'(?:\b0?{day}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month}|{short})\.?|\b(?:{month}|{short})\.?\s+0?{day}(?:st|nd|rd|th)?)'
+ if re.search(datepat+rf'\s*,?\s*{d.year}\b',quote,re.I):return True
+ # Annual dates are allowed only with matching explicit cycle evidence from the same source.
+ if not isinstance(cycle_quote,str) or not re.search(rf'(?i)(?:20{d.year%100:02d}\s*[-–]?\s*(?:entrepreneurship|programme|program|application|competition)|(?:programme|program|competition|apply|application|TEF)\s*(?:in\s*)?{d.year}\b)',cycle_quote):return False
+ if d.year!=datetime.datetime.now(datetime.timezone.utc).year:return False
+ if not re.search(r'(?i)\b(?:every year|annual(?:ly)?|each year)\b',quote):return False
+ if re.search(datepat+r'\s*,?\s*20\d{2}\b',quote,re.I):return False
+ return bool(re.search(datepat,quote,re.I))
+def validated_foundations(result,sources,index=None):
  verified=[];discarded=0
  for f in result.get('findings',[]) if isinstance(result.get('findings'),list) else []:
-  if isinstance(f,dict) and isinstance(f.get('source_id'),str) and f['source_id'] in sources and exact(sources[f['source_id']],f.get('quote')):
-   verified.append({'source_id':f['source_id'],'quote':f['quote']})
-  else:discarded+=1
+  if isinstance(f,dict):
+   f=resolve_evidence(dict(f),index or {})
+   if isinstance(f.get('source_id'),str) and f['source_id'] in sources and exact(sources[f['source_id']],f.get('quote')):
+    verified.append({'source_id':f['source_id'],'quote':f['quote'],'evidence_id':f.get('evidence_id')});continue
+  discarded+=1
  return {'verified_quotes':verified,'invalid_citations_removed':discarded,'missing_information':result.get('missing_information',[])}
 def applicant_evidence_ok(rule,check,profile):
  evidence=check.get('applicant_evidence')
@@ -76,7 +114,10 @@ def applicant_evidence_ok(rule,check,profile):
  # An explicitly missing/unknown fact must not be used as positive proof.
  if re.search(r'(?i)\b(?:unknown|unverified|not provided|not confirmed|not yet confirmed|no confirmed|no evidence|not available)\b',evidence):return False
  rule_text=str(rule.get('rule',''))+' '+str(rule.get('quote',''))
- if re.search(r'(?i)\b(?:age|aged|years old|adult|citizenship|citizen|nationality)\b',rule_text) and re.search(r'(?i)\b(?:age|citizenship|nationality)\b.{0,45}\b(?:not provided|unknown|unverified|not confirmed)\b',str(profile.get('facts',''))):return False
+ if re.search(r'(?i)\b(?:age|aged|years old|adult|18 or older|18 years)\b',rule_text):
+  if not re.search(r'(?i)\b(?:age(?:d)?\s*(?:is|:)?\s*\d{2}|\d{2}\s+years old|at least 18|18 or older|adult)\b',evidence):return False
+ if re.search(r'(?i)\b(?:citizenship|citizen|nationality)\b',rule_text):
+  if not re.search(r'(?i)\b(?:citizenship|citizen|nationality)\b',evidence):return False
  return True
 def run_agent(pid,candidate,agent,data,contract):
  out=call(agent,data,contract)
@@ -126,32 +167,44 @@ def save_app(pid,key,state,data):
   write('UPDATE applications SET state=?,data=? WHERE id=?',(state,j(data),old['id']));return old['id']
  aid=str(uuid.uuid4());write('INSERT INTO applications VALUES (?,?,?,?,?,?)',(aid,pid,key,state,j(data),now()));return aid
 def scan_profile(pid,p):
- ss=collect(pid,p);sources=public_view(ss);context={'profile':{k:v for k,v in p.items() if k not in ('urls','official_domains','consent')},'sources':sources}
+ ss=collect(pid,p);sources=public_view(ss);index=evidence_index(sources);catalog=evidence_catalog(index);context={'profile':{k:v for k,v in p.items() if k not in ('urls','official_domains','consent')},'sources':[{'id':x['id'],'url':x['url'],'official_candidate':x['official_candidate']} for x in sources],'evidence_passages':catalog,'today_utc':now()}
  classify=run_agent(pid,'foundation','URL',{'urls':p['urls'],'sources':[{k:v for k,v in s.items() if k!='text'} for s in ss]},'{"classifications":[{"url":"","category":"","notes":""}]}')
  if not sources:return {'sources':ss,'applications':0}
  base={}; src={s['id']:s for s in sources}
  for agent in ['01','02','03','04']:
-  raw=run_agent(pid,'foundation',agent,dict(context,previous=base),'{"findings":[{"text":"","source_id":"","quote":""}],"analysis":"","missing_information":[],"proposed_targets":[]}')
-  base[agent]=validated_foundations(raw,src)
- candidates=run_agent(pid,'foundation','05B',dict(context,concept=base['04']),'{"opportunities":[{"title":"","source_id":"","official_excerpt":"","deadline_iso":"","deadline_quote":"","channel":"gmail|outlook|portal|linkedin|manual","recipient":"","route_quote":"","fit_reason":""}]}').get('opportunities',[])
+  raw=run_agent(pid,'foundation',agent,dict(context,previous=base),'{"findings":[{"evidence_id":""}],"analysis":"","missing_information":[],"proposed_targets":[]}')
+  base[agent]=validated_foundations(raw,src,index)
+ candidates=run_agent(pid,'foundation','05B',dict(context,concept=base['04']),'{"opportunities":[{"title":"","source_id":"","opportunity_evidence_id":"","deadline_iso":"","deadline_evidence_id":"","cycle_evidence_id":"","channel":"gmail|outlook|portal|linkedin|manual","recipient":"","route_evidence_id":""}]}').get('opportunities',[])
  src={s['id']:s for s in sources}; count=0
  for cand in candidates[:5]:
   if not isinstance(cand,dict):continue
   s=src.get(cand.get('source_id'));key=sha([cand.get('title','').strip().lower(),(urlsplit(s['url']).hostname or '') if s else cand.get('source_id')])
   existing=one('SELECT state FROM applications WHERE profile=? AND candidate=?',(pid,key))
   if existing and existing['state'] not in ('blocked','needs_review','low_priority','audit_failed'):continue
-  cand=dict(cand);cand['fit_reason']='Official-source candidate only; applicant eligibility remains unverified.'
+  cand=dict(cand)
+  for fld,ref in [('official_excerpt','opportunity_evidence_id'),('deadline_quote','deadline_evidence_id'),('cycle_quote','cycle_evidence_id'),('route_quote','route_evidence_id')]:resolve_evidence(cand,index,fld,ref,cand.get('source_id'))
+  # A portal/manual route must point to the source or an explicitly supported URL, not an applicant name.
+  if s and cand.get('channel') in ('portal','manual','linkedin'):
+   recipient=cand.get('recipient','')
+   if not isinstance(recipient,str) or not recipient.startswith('https://') or recipient not in cand.get('route_quote',''):
+    cand['recipient']=s['url'];cand['channel']='manual'
+  cand['fit_reason']='Official-source candidate only; applicant eligibility remains unverified.'
   item={'candidate':cand,'source':s,'base':base,'classification':classify}
   issues=[]
   if not s or not s['official_candidate']:issues.append('Official source unverified')
   if not s or not exact(s,cand.get('official_excerpt')):issues.append('Opportunity quote is not verbatim')
   if not s or not exact(s,cand.get('deadline_quote')):issues.append('Deadline quote is not verbatim')
   if not deadline_ok(cand.get('deadline_iso','')):issues.append('Deadline expired, unknown or invalid')
-  if not deadline_evidence_matches(cand.get('deadline_iso',''),cand.get('deadline_quote')):issues.append('Deadline date not explicitly supported by quote')
+  if not deadline_evidence_matches(cand.get('deadline_iso',''),cand.get('deadline_quote'),cand.get('cycle_quote','') if s and exact(s,cand.get('cycle_quote')) else ''):issues.append('Deadline date not explicitly supported by quote')
   if issues:
    save_app(pid,key,'blocked',dict(item,reason='; '.join(issues)));continue
   # Explicitly label source as candidate-official: founder must verify organisation identity and rules.
-  data={'profile':context['profile'],'source':s,'candidate':cand,'base':base}
+  related_ids={x['id'] for x in sources if x['official_candidate'] and urlsplit(x['url']).hostname==urlsplit(s['url']).hostname}
+  related={k:v for k,v in index.items() if v['source_id'] in related_ids}
+  data={'profile':context['profile'],'source':s,'candidate':cand,'base':base,'evidence_passages':evidence_catalog(related),'today_utc':now()}
+  def rule_quote_ok(r):
+   source=src.get(r.get('source_id',s['id']))
+   return source is not None and source['id'] in related_ids and exact(source,r.get('quote'))
   def project():
    a={}
    for role in ['05A','06A','07A']:
@@ -160,16 +213,19 @@ def scan_profile(pid,p):
    return a
   def funding():
    b={}
-   b['06B']=run_agent(pid,key,'06B',data,'{"rules":[{"id":"","rule":"","quote":"","mandatory":true}],"required_documents":[{"code":"A","requirement":"","quote":""}],"limits":"","missing_information":[]}')
+   b['06B']=run_agent(pid,key,'06B',data,'{"rules":[{"id":"","rule":"","evidence_id":"","mandatory":true}],"required_documents":[{"code":"A","requirement":"","evidence_id":""}],"limits":"","missing_information":[]}')
+   for r in b['06B'].get('rules',[])+b['06B'].get('required_documents',[]):
+    if isinstance(r,dict):resolve_evidence(r,related)
    b['07B']=run_agent(pid,key,'07B',dict(data,guidelines=b['06B']),'{"checks":[{"id":"","result":"PASS|FAIL|UNKNOWN","applicant_evidence":"","rationale":""}],"alignment_points":0,"sector_points":0,"amount_points":0,"project_points":0,"document_points":0,"timing_points":0,"evidence_points":0}')
-   b['08B']=run_agent(pid,key,'08B',dict(data,guidelines=b['06B']),'{"deadline_iso":"","quote":"","status":"open|closed|unknown","notes":""}')
+   b['08B']=run_agent(pid,key,'08B',dict(data,guidelines=b['06B']),'{"deadline_iso":"","evidence_id":"","status":"open|closed|unknown","notes":""}')
+   resolve_evidence(b['08B'],related,source_id=s['id'])
    return b
   with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
    fa=ex.submit(project);fb=ex.submit(funding);a=fa.result();b=fb.result()
   item.update(project=a,funding=b)
   checks=b['07B'].get('checks',[]); rules=b['06B'].get('rules',[]); mandatory=[x for x in rules if x.get('mandatory') is not False]
   cm={x.get('id'):x for x in checks};profile_text=j(context['profile'])
-  missing=[r for r in mandatory if not exact(s,r.get('quote')) or not applicant_evidence_ok(r,cm.get(r.get('id'),{}),context['profile'])]
+  missing=[r for r in mandatory if not rule_quote_ok(r) or not applicant_evidence_ok(r,cm.get(r.get('id'),{}),context['profile'])]
   dates=b['08B']
   if not mandatory or len({r.get('id') for r in mandatory})!=len(mandatory) or any(not r.get('id') for r in mandatory) or missing or b['06B'].get('missing_information') or dates.get('status')!='open' or dates.get('deadline_iso')!=cand.get('deadline_iso') or not exact(s,dates.get('quote')):
    save_app(pid,key,'blocked',dict(item,reason='Mandatory rules or deadline unresolved',unresolved_rules=missing));continue
@@ -180,7 +236,7 @@ def scan_profile(pid,p):
   except (KeyError,ValueError,InvalidOperation,TypeError) as e:save_app(pid,key,'needs_review',dict(item,reason='Invalid budget'));continue
   item['budget']=budget
   required=b['06B'].get('required_documents',[])
-  if not required or any(x.get('code') not in DOCS or not exact(s,x.get('quote')) for x in required):save_app(pid,key,'needs_review',dict(item,reason='Document requirements unresolved'));continue
+  if not required or any(x.get('code') not in DOCS or not rule_quote_ok(x) for x in required):save_app(pid,key,'needs_review',dict(item,reason='Document requirements unresolved'));continue
   if any(x.get('code') in ('X',) for x in required):save_app(pid,key,'needs_review',dict(item,reason='Authentic annexes required; manual completion'));continue
   codes=sorted(set(x['code'] for x in required)|{'D','G','Q','Z'})
   nd=dict(data,project=a,funding=b,budget=budget,document_codes=codes)
@@ -190,7 +246,11 @@ def scan_profile(pid,p):
    save_app(pid,key,'needs_review',dict(item,reason='Missing authentic documents or information'));continue
   sections={}
   for role,rolecodes in [('09B','ADEIKTUV'),('09C','BCHJMNOPRSWY'),('09D','FG'),('09E','L')]:
-   sections[role]=run_agent(pid,key,role,dict(nd,requirements=req,assigned_codes=[c for c in codes if c in rolecodes]),'{"documents":[{"code":"D","title":"","sections":[{"heading":"","text":"","claims":[{"source_id":"","quote":""}]}]}],"missing_information":[],"subject":"","body":""}')
+   sections[role]=run_agent(pid,key,role,dict(nd,requirements=req,assigned_codes=[c for c in codes if c in rolecodes]),'{"documents":[{"code":"D","title":"","sections":[{"heading":"","text":"","claims":[{"evidence_id":""}]}]}],"missing_information":[],"subject":"","body":""}')
+  for v in sections.values():
+   for doc in v.get('documents',[]):
+    for sec in doc.get('sections',[]):
+     for cl in sec.get('claims',[]):resolve_evidence(cl,related)
   item['drafts']=sections
   assembled=run_agent(pid,key,'09F',dict(nd,drafts=sections),'{"checks":[],"missing_information":[],"notes":""}')
   item['assembly']=assembled
@@ -203,7 +263,10 @@ def scan_profile(pid,p):
    invalid=absent or badclaims or any(v.get('missing_information') for v in sections.values()) or assembled.get('missing_information')
    if not invalid and audit.get('passed') is True and int(audit.get('score',0))>=90 and not audit.get('critical_errors'):break
    if n<2:
-    fix=run_agent(pid,key,'09B',dict(nd,documents=all_docs,audit=audit,missing_codes=absent),'{"documents":[{"code":"","title":"","sections":[{"heading":"","text":"","claims":[{"source_id":"","quote":""}]}]}]}')
+    fix=run_agent(pid,key,'09B',dict(nd,documents=all_docs,audit=audit,missing_codes=absent),'{"documents":[{"code":"","title":"","sections":[{"heading":"","text":"","claims":[{"evidence_id":""}]}]}]}')
+    for doc in fix.get('documents',[]):
+     for sec in doc.get('sections',[]):
+      for cl in sec.get('claims',[]):resolve_evidence(cl,related)
     all_docs.update({x['code']:x for x in fix.get('documents',[]) if x.get('code') in codes})
   item.update(audit=audit,documents=all_docs)
   if invalid or audit.get('passed') is not True or int(audit.get('score',0))<90 or audit.get('critical_errors'):
