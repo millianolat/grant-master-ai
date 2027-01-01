@@ -107,4 +107,32 @@ class Tests(unittest.TestCase):
   with patch('engine.fetch',return_value=s),patch('engine.call',side_effect=inconsistent):
    self.assertEqual(e.scan_profile(pid,self.profile())['applications'],0)
    self.assertIn('Deadline date not explicitly supported',e.load_app(e.rows('SELECT id FROM applications')[0]['id'])['data']['reason'])
+ def test_evidence_id_hydrates_literal_quote(self):
+  src={'id':'source-a','url':'https://example.org','text':'Applications close on 28 June 2026. '+('Other words here. '*80)}
+  ix=e.evidence_index([src]);eid=next(iter(ix))
+  result=e.validated_foundations({'findings':[{'evidence_id':eid,'quote':'fake'},{'evidence_id':'fake-id','source_id':'source-a','quote':'Applications close on 28 June 2026.'}]},{'source-a':src},ix)
+  self.assertEqual(result['invalid_citations_removed'],1);self.assertTrue(e.exact(src,result['verified_quotes'][0]['quote']))
+  cross=e.resolve_evidence({'evidence_id':eid},ix,source_id='source-b');self.assertEqual(cross['quote'],'')
+ def test_annual_date_with_current_cycle_evidence(self):
+  year=datetime.datetime.now(datetime.timezone.utc).year
+  deadline=f'{year}-03-01T00:00:00+00:00';annual='Every year applications close on the 1st of March.'
+  self.assertTrue(e.deadline_evidence_matches(deadline,annual,f'TEF Entrepreneurship Programme {year}'))
+  self.assertFalse(e.deadline_evidence_matches(deadline,annual,f'TEF Entrepreneurship Programme {year-1}'))
+  self.assertFalse(e.deadline_evidence_matches(deadline,annual+' Previous cycle: 1 March '+str(year-1),f'TEF Entrepreneurship Programme {year}'))
+ def test_pipeline_with_passage_ids(self):
+  s,fake=self.fixture();pid=e.put_profile(self.profile())
+  def choose(agent,data,contract):
+   r=fake(agent,data,contract)
+   if agent=='05B':
+    ev=data['evidence_passages'][0];c=r['opportunities'][0]
+    c.update(opportunity_evidence_id=ev['evidence_id'],deadline_evidence_id=ev['evidence_id'],route_evidence_id=ev['evidence_id'])
+   if agent=='06B':
+    ev=data['evidence_passages'][0]
+    for r0 in r['rules']+r['required_documents']:r0['evidence_id']=ev['evidence_id']
+   if agent=='08B':r['evidence_id']=data['evidence_passages'][0]['evidence_id']
+   return r
+  with patch('engine.fetch',return_value=s),patch('engine.call',side_effect=choose):
+   self.assertEqual(e.scan_profile(pid,self.profile())['applications'],1)
+ def test_country_is_not_citizenship_proof(self):
+  self.assertFalse(e.applicant_evidence_ok({'rule':'Must be an African citizen'},{'result':'PASS','applicant_evidence':'Nigeria'},{'country':'Nigeria'}))
 if __name__=='__main__':unittest.main()
