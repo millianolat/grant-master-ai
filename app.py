@@ -15,6 +15,23 @@ def home():return HTMLResponse(Path(__file__).with_name('dashboard.html').read_t
 @app.get('/api/status',dependencies=[Depends(auth)])
 def status():
  return {'profiles':e.rows('SELECT * FROM profiles ORDER BY rowid DESC'),'applications':e.rows('SELECT id,profile,state,data,created FROM applications ORDER BY created DESC'),'jobs':e.rows('SELECT * FROM jobs ORDER BY created DESC LIMIT 25'),'correspondence':e.rows('SELECT * FROM correspondence ORDER BY created DESC LIMIT 50'),'live_send':os.getenv('GM_LIVE_SEND')=='true','model_configured':bool(os.getenv('OPENAI_API_KEY'))}
+@app.post('/api/model-check',dependencies=[Depends(auth)])
+def model_check():
+ # A fixed synthetic request, never applicant data and never a submission.
+ import model
+ from urllib.error import HTTPError, URLError
+ if not os.getenv('OPENAI_API_KEY'):raise HTTPException(503,'OPENAI_API_KEY is not configured')
+ try:
+  result=model.call('01',{'synthetic_test':True,'instruction':'Connectivity test only. Return {"ok":true}. No factual or grant claims.'},'{"ok":true}')
+ except HTTPError as x:
+  try:code=json.loads(x.read(4096)).get('error',{}).get('code')
+  except Exception:code=None
+  safe_codes={'insufficient_quota','invalid_api_key','model_not_found','rate_limit_exceeded','missing_scope','permission_denied','billing_hard_limit_reached'}
+  raise HTTPException(502,{'provider_status':x.code,'provider_code':code if code in safe_codes else 'provider_error'})
+ except (URLError,TimeoutError):raise HTTPException(502,'OpenAI connection failed')
+ except Exception:raise HTTPException(502,'OpenAI output validation failed')
+ if result.get('ok') is not True:raise HTTPException(502,'Unexpected synthetic response')
+ return {'ok':True,'model':os.getenv('OPENAI_MODEL','gpt-4.1-mini'),'synthetic':True}
 @app.post('/api/profiles',dependencies=[Depends(auth)])
 def profile(p:dict):
  try:return {'id':e.put_profile(p)}
