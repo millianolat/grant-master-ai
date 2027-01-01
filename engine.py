@@ -98,6 +98,25 @@ def deadline_evidence_matches(value,quote,cycle_quote=''):
  if not re.search(r'(?i)\b(?:every year|annual(?:ly)?|each year)\b',quote):return False
  if re.search(datepat+r'\s*,?\s*20\d{2}\b',quote,re.I):return False
  return bool(re.search(datepat,quote,re.I))
+def repair_candidate_deadline(cand,source,index):
+ # Recover only from the candidate's own captured official page. Do not use
+ # another opportunity's deadline, invent quotes, or change the model's date.
+ if not source or not source.get('official_candidate') or not deadline_ok(cand.get('deadline_iso','')):return
+ entries=[(k,v['quote']) for k,v in index.items() if v['source_id']==source['id']]
+ date=cand['deadline_iso']
+ def valid(q,c=''):
+  return exact(source,q) and deadline_evidence_matches(date,q,c)
+ if valid(cand.get('deadline_quote'),cand.get('cycle_quote','') if exact(source,cand.get('cycle_quote')) else ''):return
+ # Prefer the explicitly dated passage. Recurring dates must contain a
+ # deadline cue and be anchored by a separate current-cycle passage.
+ for key,q in entries:
+  if re.search(r'(?i)\b(?:deadline|closes?|closure|until|till|ends?)\b',q) and valid(q):
+   cand.update(deadline_evidence_id=key,deadline_quote=q,deadline_evidence_recovered=True);return
+ for key,q in entries:
+  if not re.search(r'(?i)\b(?:deadline|closes?|closure|until|till|ends?)\b',q):continue
+  for cycle_id,cycle in entries:
+   if valid(q,cycle):
+    cand.update(deadline_evidence_id=key,deadline_quote=q,cycle_evidence_id=cycle_id,cycle_quote=cycle,deadline_evidence_recovered=True);return
 def validated_foundations(result,sources,index=None):
  verified=[];discarded=0
  for f in result.get('findings',[]) if isinstance(result.get('findings'),list) else []:
@@ -183,6 +202,7 @@ def scan_profile(pid,p):
   if existing and existing['state'] not in ('blocked','needs_review','low_priority','audit_failed'):continue
   cand=dict(cand)
   for fld,ref in [('official_excerpt','opportunity_evidence_id'),('deadline_quote','deadline_evidence_id'),('cycle_quote','cycle_evidence_id'),('route_quote','route_evidence_id')]:resolve_evidence(cand,index,fld,ref,cand.get('source_id'))
+  repair_candidate_deadline(cand,s,index)
   # A portal/manual route must point to the source or an explicitly supported URL, not an applicant name.
   if s and cand.get('channel') in ('portal','manual','linkedin'):
    recipient=cand.get('recipient','')
@@ -227,7 +247,7 @@ def scan_profile(pid,p):
   cm={x.get('id'):x for x in checks};profile_text=j(context['profile'])
   missing=[r for r in mandatory if not rule_quote_ok(r) or not applicant_evidence_ok(r,cm.get(r.get('id'),{}),context['profile'])]
   dates=b['08B']
-  if not mandatory or len({r.get('id') for r in mandatory})!=len(mandatory) or any(not r.get('id') for r in mandatory) or missing or b['06B'].get('missing_information') or dates.get('status')!='open' or dates.get('deadline_iso')!=cand.get('deadline_iso') or not exact(s,dates.get('quote')):
+  if not mandatory or len({r.get('id') for r in mandatory})!=len(mandatory) or any(not r.get('id') for r in mandatory) or missing or b['06B'].get('missing_information') or dates.get('status')!='open' or dates.get('deadline_iso')!=cand.get('deadline_iso') or not exact(s,dates.get('quote')) or not deadline_evidence_matches(dates.get('deadline_iso',''),dates.get('quote'),cand.get('cycle_quote','')):
    save_app(pid,key,'blocked',dict(item,reason='Mandatory rules or deadline unresolved',unresolved_rules=missing));continue
   points=[('alignment_points',20),('sector_points',15),('amount_points',10),('project_points',10),('document_points',10),('timing_points',5),('evidence_points',5)]
   score=25+sum(max(0,min(m,int(b['07B'].get(k,0)))) for k,m in points);item['score']=score
