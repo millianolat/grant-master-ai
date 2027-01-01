@@ -4,7 +4,7 @@ PROMPTS=json.loads(Path(__file__).with_name('prompts.json').read_text())
 def call(agent,data,contract):
  key=os.getenv('OPENAI_API_KEY')
  if not key:raise RuntimeError('Configure OPENAI_API_KEY before research')
- prompt=PROMPTS['common']+'\n'+PROMPTS['agents'][agent]['prompt']+'\nReturn ONE JSON object matching this contract: '+contract+'\nNo markdown fences.'
+ prompt=PROMPTS['common']+'\n'+PROMPTS['agents'][agent]['prompt']+'\nReturn ONE JSON object matching this contract: '+contract+'\nNo markdown fences. Every source_id and quote must be a literal substring of the supplied source text (not a paraphrase or a profile quote). Keep applicant-reported facts separate from public evidence. Never infer age, citizenship, registration, revenue, traction or eligibility from silence, geography or generic funder requirements. A missing mandatory fact is UNKNOWN. A date must be expressly supported by the quoted source, including its year. Do not describe a closed or unverified call as open; do not invent fit claims.'
  body={'model':os.getenv('OPENAI_MODEL','gpt-4.1-mini'),'input':[{'role':'developer','content':prompt},{'role':'user','content':json.dumps(data,ensure_ascii=False)}],'text':{'format':{'type':'json_object'}},'max_output_tokens':6500,'store':False}
  req=urllib.request.Request('https://api.openai.com/v1/responses',data=json.dumps(body).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
  with urllib.request.urlopen(req,timeout=180) as r: out=json.load(r)
