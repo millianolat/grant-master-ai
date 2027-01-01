@@ -51,6 +51,33 @@ def deadline_ok(value):
  try:
   d=datetime.datetime.fromisoformat(value.replace('Z','+00:00'));return d.tzinfo is not None and d>datetime.datetime.now(datetime.timezone.utc)
  except Exception:return False
+def deadline_evidence_matches(value,quote):
+ # A future ISO timestamp alone is not evidence; require the same calendar date in the actual quote.
+ try:d=datetime.datetime.fromisoformat(value.replace('Z','+00:00'))
+ except (AttributeError,ValueError):return False
+ if not isinstance(quote,str) or str(d.year) not in quote:return False
+ month=d.strftime('%B');short=d.strftime('%b');day=str(d.day)
+ numeric=[d.strftime('%Y-%m-%d'),d.strftime('%d/%m/%Y'),d.strftime('%d-%m-%Y')]
+ if any(x in quote for x in numeric):return True
+ pat=rf'(?i)(?:\b0?{day}(?:st|nd|rd|th)?\s+(?:{month}|{short})\.?\s*,?\s*{d.year}\b|\b(?:{month}|{short})\.?\s+0?{day}(?:st|nd|rd|th)?\s*,?\s*{d.year}\b)'
+ return bool(re.search(pat,quote))
+def validated_foundations(result,sources):
+ # Only literal external quotations pass forward as evidence. Free-form analysis is not proof.
+ verified=[];discarded=0
+ for f in result.get('findings',[]) if isinstance(result.get('findings'),list) else []:
+  if isinstance(f,dict) and isinstance(f.get('source_id'),str) and f['source_id'] in sources and exact(sources[f['source_id']],f.get('quote')):
+   verified.append({'source_id':f['source_id'],'quote':f['quote']})
+  else:discarded+=1
+ return {'verified_quotes':verified,'invalid_citations_removed':discarded,'missing_information':result.get('missing_information',[])}
+def applicant_evidence_ok(rule,check,profile):
+ evidence=check.get('applicant_evidence')
+ if not isinstance(evidence,str) or not evidence.strip() or check.get('result')!='PASS':return False
+ if not any(evidence in str(v) for v in profile.values() if isinstance(v,str)):return False
+ # An explicitly missing/unknown fact must not be used as positive proof.
+ if re.search(r'(?i)\b(?:unknown|unverified|not provided|not confirmed|not yet confirmed|no confirmed|no evidence|not available)\b',evidence):return False
+ rule_text=str(rule.get('rule',''))+' '+str(rule.get('quote',''))
+ if re.search(r'(?i)\b(?:age|aged|years old|adult|citizenship|citizen|nationality)\b',rule_text) and re.search(r'(?i)\b(?:age|citizenship|nationality)\b.{0,45}\b(?:not provided|unknown|unverified|not confirmed)\b',str(profile.get('facts',''))):return False
+ return True
 def run_agent(pid,candidate,agent,data,contract):
  out=call(agent,data,contract)
  write('INSERT INTO runs VALUES (?,?,?,?,?,?,?)',(str(uuid.uuid4()),pid,candidate,agent,sha(data),j(out),now()));return out
@@ -66,7 +93,7 @@ def collect(pid,p):
  for s in ss:
   if s.get('official_candidate'):
    for u in s.get('links',[]):
-    if u not in seen and domain_ok(u,p) and re.search(r'grant|funding|apply|call-for|application|opportunit',urlsplit(u).path,re.I):
+    if u not in seen and domain_ok(u,p) and re.search(r'grant|funding|apply|call-for|application|opportunit',urlsplit(u).path,re.I) and not re.search(r'procurement|vacanc|career|tender|/jobs',urlsplit(u).path,re.I):
      seen.add(u);extra.append(u)
  try:
   discovered=discover_public(p["country"],p["industry"])
@@ -76,7 +103,7 @@ def collect(pid,p):
   try:
    s=fetch(u);s['id']=sha([pid,s['url'],s['hash']]);s['official_candidate']=domain_ok(s['url'],p);s['text']=s['text'][:18000]
    write('INSERT OR IGNORE INTO sources VALUES (?,?,?,?)',(s['id'],pid,j(s),now()));ss.append(s)
-  except Exception:pass
+  except Exception as exc:ss.append({'url':u,'error':type(exc).__name__+': '+str(exc)[:120]})
  return ss
 def public_view(ss):return [{k:s[k] for k in ('id','url','text','official_candidate','accessed','hash') if k in s} for s in ss if 'id'in s]
 def budget_check(b):
@@ -102,9 +129,10 @@ def scan_profile(pid,p):
  ss=collect(pid,p);sources=public_view(ss);context={'profile':{k:v for k,v in p.items() if k not in ('urls','official_domains','consent')},'sources':sources}
  classify=run_agent(pid,'foundation','URL',{'urls':p['urls'],'sources':[{k:v for k,v in s.items() if k!='text'} for s in ss]},'{"classifications":[{"url":"","category":"","notes":""}]}')
  if not sources:return {'sources':ss,'applications':0}
- base={}
+ base={}; src={s['id']:s for s in sources}
  for agent in ['01','02','03','04']:
-  base[agent]=run_agent(pid,'foundation',agent,dict(context,previous=base),'{"findings":[{"text":"","source_id":"","quote":""}],"analysis":"","missing_information":[],"proposed_targets":[]}')
+  raw=run_agent(pid,'foundation',agent,dict(context,previous=base),'{"findings":[{"text":"","source_id":"","quote":""}],"analysis":"","missing_information":[],"proposed_targets":[]}')
+  base[agent]=validated_foundations(raw,src)
  candidates=run_agent(pid,'foundation','05B',dict(context,concept=base['04']),'{"opportunities":[{"title":"","source_id":"","official_excerpt":"","deadline_iso":"","deadline_quote":"","channel":"gmail|outlook|portal|linkedin|manual","recipient":"","route_quote":"","fit_reason":""}]}').get('opportunities',[])
  src={s['id']:s for s in sources}; count=0
  for cand in candidates[:5]:
@@ -112,9 +140,16 @@ def scan_profile(pid,p):
   s=src.get(cand.get('source_id'));key=sha([cand.get('title','').strip().lower(),(urlsplit(s['url']).hostname or '') if s else cand.get('source_id')])
   existing=one('SELECT state FROM applications WHERE profile=? AND candidate=?',(pid,key))
   if existing and existing['state'] not in ('blocked','needs_review','low_priority','audit_failed'):continue
+  cand=dict(cand);cand['fit_reason']='Official-source candidate only; applicant eligibility remains unverified.'
   item={'candidate':cand,'source':s,'base':base,'classification':classify}
-  if not s or not s['official_candidate'] or not exact(s,cand.get('official_excerpt')) or not exact(s,cand.get('deadline_quote')) or not deadline_ok(cand.get('deadline_iso','')):
-   save_app(pid,key,'blocked',dict(item,reason='Official source, active deadline or quote unverified'));continue
+  issues=[]
+  if not s or not s['official_candidate']:issues.append('Official source unverified')
+  if not s or not exact(s,cand.get('official_excerpt')):issues.append('Opportunity quote is not verbatim')
+  if not s or not exact(s,cand.get('deadline_quote')):issues.append('Deadline quote is not verbatim')
+  if not deadline_ok(cand.get('deadline_iso','')):issues.append('Deadline expired, unknown or invalid')
+  if not deadline_evidence_matches(cand.get('deadline_iso',''),cand.get('deadline_quote')):issues.append('Deadline date not explicitly supported by quote')
+  if issues:
+   save_app(pid,key,'blocked',dict(item,reason='; '.join(issues)));continue
   # Explicitly label source as candidate-official: founder must verify organisation identity and rules.
   data={'profile':context['profile'],'source':s,'candidate':cand,'base':base}
   def project():
@@ -134,7 +169,7 @@ def scan_profile(pid,p):
   item.update(project=a,funding=b)
   checks=b['07B'].get('checks',[]); rules=b['06B'].get('rules',[]); mandatory=[x for x in rules if x.get('mandatory') is not False]
   cm={x.get('id'):x for x in checks};profile_text=j(context['profile'])
-  missing=[r for r in mandatory if not exact(s,r.get('quote')) or cm.get(r.get('id'),{}).get('result')!='PASS' or not cm.get(r.get('id'),{}).get('applicant_evidence') or cm[r['id']]['applicant_evidence'] not in profile_text]
+  missing=[r for r in mandatory if not exact(s,r.get('quote')) or not applicant_evidence_ok(r,cm.get(r.get('id'),{}),context['profile'])]
   dates=b['08B']
   if not mandatory or len({r.get('id') for r in mandatory})!=len(mandatory) or any(not r.get('id') for r in mandatory) or missing or b['06B'].get('missing_information') or dates.get('status')!='open' or dates.get('deadline_iso')!=cand.get('deadline_iso') or not exact(s,dates.get('quote')):
    save_app(pid,key,'blocked',dict(item,reason='Mandatory rules or deadline unresolved',unresolved_rules=missing));continue
@@ -181,7 +216,7 @@ def scan_profile(pid,p):
    write("UPDATE applications SET state='awaiting_approval',data=? WHERE id=?",(j(item),aid));count+=1
   except Exception:
    write("UPDATE applications SET state='needs_review' WHERE id=?",(aid,));raise
- return {'sources':len(ss),'applications':count}
+ return {'sources':len(ss),'sources_retrieved':len(sources),'source_errors':[{'url':x.get('url'),'error':x['error']} for x in ss if 'error' in x],'invalid_foundation_citations_removed':sum(x['invalid_citations_removed'] for x in base.values()),'applications':count}
 def render(aid,item):
  from docx import Document
  from openpyxl import Workbook
