@@ -1,0 +1,79 @@
+import unittest, tempfile,os,sys,json,datetime,uuid
+from pathlib import Path
+from unittest.mock import patch
+temp=tempfile.TemporaryDirectory();os.environ['GM_DATA']=temp.name
+os.environ['GM_TOKEN']='test-token-with-more-than-24-characters'
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import engine as e, research, model, connectors
+from fastapi.testclient import TestClient
+import app
+class Tests(unittest.TestCase):
+ def setUp(self):
+  with e.db() as c:
+   for table in ['profiles','applications','approvals','dispatch','jobs','sources','runs','correspondence']:c.execute('DELETE FROM '+table)
+ def profile(self):
+  return {'name':'Synthetic company','country':'Nigeria','entity_type':'Company','industry':'Solar','stage':'Early','problem':'Power interruptions','solution':'Solar service','funding_need':'USD 100','facts':'Applicant registered in Nigeria','urls':['https://example.org/grants','https://example.org/call'],'official_domains':['example.org'],'consent':True}
+ def fixture(self):
+  date=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=30)).isoformat()
+  quote='Registered companies in Nigeria are eligible.'
+  route='Send applications to grants@example.org by email.'
+  text=quote+' Apply for Solar Grant. Deadline '+date+'. '+route+' Required: grant proposal and budget.'
+  s={'url':'https://example.org/grants','original_url':'https://example.org/grants','hash':'hash-1','text':text,'accessed':e.now(),'links':[]}
+  def fake(agent,data,contract):
+   if agent=='05B':
+    source=data['sources'][0]
+    return {'opportunities':[{'title':'Synthetic Solar Grant','source_id':source['id'],'official_excerpt':'Apply for Solar Grant.','deadline_iso':date,'deadline_quote':'Deadline '+date+'.','channel':'gmail','recipient':'grants@example.org','route_quote':route}]}
+   if agent=='06B':return {'rules':[{'id':'R1','rule':quote,'quote':quote,'mandatory':True}],'required_documents':[{'code':'D','quote':'Required: grant proposal and budget.'},{'code':'G','quote':'Required: grant proposal and budget.'}],'missing_information':[]}
+   if agent=='07B':return {'checks':[{'id':'R1','result':'PASS','applicant_evidence':'Applicant registered in Nigeria'}],'alignment_points':20,'sector_points':15,'amount_points':10,'project_points':10,'document_points':10,'timing_points':5,'evidence_points':5}
+   if agent=='08B':return {'deadline_iso':date,'status':'open','quote':'Deadline '+date+'.'}
+   if agent=='08A':return {'currency':'USD','lines':[{'activity':'Training','category':'Training','quantity':2,'unit_cost':50,'basis':'Synthetic estimate'}]}
+   if agent=='09A':return {'requirements':[],'missing_information':[]}
+   if agent in ['09B','09D']:return {'documents':[{'code':'D' if agent=='09B' else 'G','title':'Synthetic draft','sections':[{'heading':'Project','text':'Synthetic proposal for reviewer test.','claims':[]}]}],'missing_information':[]}
+   if agent=='09E':return {'documents':[],'subject':'Solar Grant','body':'Synthetic test draft','missing_information':[]}
+   if agent=='10':return {'passed':True,'score':95,'critical_errors':[]}
+   return {'missing_information':[],'analysis':'Synthetic fixture'}
+  return s,fake
+ def test_urls(self):
+  self.assertEqual(len(research.parse_batch(['https://example.org/a','https://example.org/b'])),2)
+  for xs in [['https://example.org'],['https://example.org','https://example.org/'],['ftp://test.com','https://example.org'],['https://x.com/'+str(i) for i in range(31)]]:
+   with self.assertRaises(ValueError):research.parse_batch(xs)
+ def test_private_network(self):
+  with self.assertRaises(ValueError):research.public_ips('127.0.0.1',80)
+ def test_budget(self):
+  b=e.budget_check({'currency':'USD','lines':[{'activity':'A','quantity':'2','unit_cost':'5.11','basis':'estimate'}]});self.assertEqual(b['total'],'10.22')
+ def test_prompt_and_workflows(self):
+  self.assertEqual(len(model.PROMPTS['agents']),26)
+  for p in Path('workflows').glob('*.json'):
+   wf=json.loads(p.read_text());self.assertFalse(wf['active']);self.assertEqual(len(wf['nodes']),3)
+ def test_auth(self):
+  c=TestClient(app.app);self.assertEqual(c.get('/api/status').status_code,401);self.assertEqual(c.get('/api/status',headers={'Authorization':'Bearer '+os.environ['GM_TOKEN']}).status_code,200)
+ def test_pipeline_and_dispatch(self):
+  s,fake=self.fixture();pid=e.put_profile(self.profile())
+  with patch('engine.fetch',return_value=s),patch('engine.call',side_effect=fake):
+   result=e.scan_profile(pid,self.profile());self.assertEqual(result['applications'],1)
+   a=e.rows('SELECT * FROM applications')[0];aid=a['id'];self.assertEqual(a['state'],'awaiting_approval')
+   self.assertIn('D.pdf',e.files_for(aid));self.assertIn('G.xlsx',e.files_for(aid))
+   e.dispatch_one(aid);self.assertFalse(e.rows('SELECT * FROM dispatch'))
+   review={'channel':'gmail','recipient':'grants@example.org','files':['D.pdf','G.xlsx'],'subject':'Synthetic','body':'Synthetic', 'confirm':False}
+   with self.assertRaises(ValueError):e.approve(aid,review)
+   review['confirm']=True
+   with patch.dict(os.environ,{'GM_GMAIL_FROM':'tester@example.com','GM_LIVE_SEND':'false'}):
+    e.approve(aid,review);e.dispatch_one(aid)
+    self.assertEqual(e.load_app(aid)['state'],'manual_required')
+    e.dispatch_one(aid);self.assertEqual(len(e.rows('SELECT * FROM dispatch')),1)
+ def test_eligibility_blocks(self):
+  s,fake=self.fixture();pid=e.put_profile(self.profile())
+  def bad(agent,data,contract):
+   r=fake(agent,data,contract)
+   if agent=='07B':r['checks'][0]['result']='FAIL'
+   return r
+  with patch('engine.fetch',return_value=s),patch('engine.call',side_effect=bad):
+   self.assertEqual(e.scan_profile(pid,self.profile())['applications'],0)
+   self.assertEqual(e.rows('SELECT state FROM applications')[0]['state'],'blocked')
+ def test_changed_artifact_blocks(self):
+  s,fake=self.fixture();pid=e.put_profile(self.profile())
+  with patch('engine.fetch',return_value=s),patch('engine.call',side_effect=fake),patch.dict(os.environ,{'GM_GMAIL_FROM':'tester@example.com'}):
+   e.scan_profile(pid,self.profile());aid=e.rows('SELECT id FROM applications')[0]['id']
+   e.approve(aid,{'channel':'gmail','recipient':'grants@example.org','files':['D.pdf'],'subject':'Synthetic','body':'Synthetic','confirm':True})
+   (e.ROOT/'artifacts'/aid/'D.pdf').write_bytes(b'changed');e.dispatch_one(aid);self.assertEqual(e.load_app(aid)['state'],'stale')
+if __name__=='__main__':unittest.main()

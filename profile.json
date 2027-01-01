@@ -1,0 +1,14 @@
+{
+ "name":"Example startup (replace with real verified profile)",
+ "country":"Nigeria",
+ "entity_type":"Registered limited company (verify)",
+ "industry":"Renewable energy",
+ "stage":"Early-stage",
+ "problem":"Replace with verified customer need",
+ "solution":"Replace with genuine project and activities",
+ "funding_need":"USD amount and intended uses",
+ "facts":"Replace with actual registration date, business stage, ownership, financial figures, evidence sources and cost assumptions. Never invent.",
+ "urls":["https://example.org/grants","https://example.com/opportunities"],
+ "official_domains":["example.org","example.com"],
+ "consent":false
+}

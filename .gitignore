@@ -1,0 +1,5 @@
+.env
+.oauth-*.json
+data/
+__pycache__/
+*.pyc
