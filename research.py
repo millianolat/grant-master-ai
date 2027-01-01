@@ -29,18 +29,25 @@ class Extract(HTMLParser):
  def handle_data(self,x):
   if not self.skip:self.parts.append(x)
 def fetch(url):
- original=canon(url); u=original
- for i in range(6):
+ original=canon(url); u=original; visited=set()
+ for i in range(8):
+  if u in visited:raise ValueError("Redirect loop at "+urlsplit(u).hostname)
+  visited.add(u)
   p=urlsplit(u); port=p.port or (443 if p.scheme=='https' else 80); ip=public_ips(p.hostname,port)[0]
   c=http.client.HTTPConnection(p.hostname,port,timeout=18)
   raw=socket.create_connection((ip,port),timeout=18)
   try:
    if p.scheme=='https':raw=ssl.create_default_context().wrap_socket(raw,server_hostname=p.hostname)
    c.sock=raw
-   c.request('GET',p.path+('?' +p.query if p.query else ''),headers={'User-Agent':'GrantMasterPrivate/2.0','Accept':'text/html,application/pdf,text/plain','Accept-Encoding':'identity','Connection':'close'})
+   # Explicit authority prevents HTTPConnection from adding :443 to HTTPS Host.
+   authority=('['+p.hostname+']') if ':' in p.hostname else p.hostname
+   if p.port and p.port!=(443 if p.scheme=='https' else 80):authority+=':'+str(p.port)
+   c.request('GET',p.path+('?' +p.query if p.query else ''),headers={'Host':authority,'User-Agent':'GrantMasterPrivate/2.0','Accept':'text/html,application/pdf,text/plain','Accept-Encoding':'identity','Connection':'close'})
    r=c.getresponse()
    if r.status in (301,302,303,307,308):
-    dest=r.getheader('Location');u=canon(urljoin(u,dest));continue
+    dest=r.getheader('Location')
+    if not dest:raise ValueError('Redirect missing Location')
+    u=canon(urljoin(u,dest));continue
    if r.status!=200:raise ValueError('HTTP '+str(r.status))
    content=r.read(5_000_001);typ=r.getheader('Content-Type','')
    if len(content)>5_000_000:raise ValueError('Source too large')
