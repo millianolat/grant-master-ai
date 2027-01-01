@@ -133,6 +133,19 @@ class Tests(unittest.TestCase):
    return r
   with patch('engine.fetch',return_value=s),patch('engine.call',side_effect=choose):
    self.assertEqual(e.scan_profile(pid,self.profile())['applications'],1)
+ def test_deadline_recovery_source_bound(self):
+  date=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=30)).date().isoformat()+'T00:00:00+00:00'
+  source={'id':'target-page','url':'https://example.org/grant','official_candidate':True,'text':'Applications close on '+date[:10]+'.'}
+  foreign={'id':'foreign-page','url':'https://other.org/grant','official_candidate':True,'text':'Applications close on '+date[:10]+'.'}
+  ix=e.evidence_index([source,foreign]);candidate={'deadline_iso':date,'deadline_quote':'','deadline_evidence_id':'foreign-page:0'}
+  e.repair_candidate_deadline(candidate,source,ix)
+  self.assertEqual(candidate['deadline_evidence_id'],'target-page:0')
+  self.assertTrue(e.exact(source,candidate['deadline_quote']))
+  wrong=dict(candidate,deadline_iso='2099-02-01T00:00:00+00:00',deadline_quote='')
+  e.repair_candidate_deadline(wrong,source,ix);self.assertEqual(wrong['deadline_quote'],'')
+  empty=dict(source,text='No deadlines announced here.')
+  wrong=dict(candidate,deadline_quote='')
+  e.repair_candidate_deadline(wrong,empty,e.evidence_index([empty,foreign]));self.assertEqual(wrong['deadline_quote'],'')
  def test_country_is_not_citizenship_proof(self):
   self.assertFalse(e.applicant_evidence_ok({'rule':'Must be an African citizen'},{'result':'PASS','applicant_evidence':'Nigeria'},{'country':'Nigeria'}))
 if __name__=='__main__':unittest.main()
